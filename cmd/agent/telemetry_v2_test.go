@@ -158,20 +158,38 @@ func TestShouldSendRealtimeSnapshotSkipsUnchangedSequence(t *testing.T) {
 
 func TestRecordAckedByRequiresEveryReliableEndpoint(t *testing.T) {
 	session := hex.EncodeToString(append(make([]byte, 15), 1))
-	record := &pb.TelemetryRecord{Record: &pb.TelemetryRecord_Event{Event: &pb.TelemetryEvent{
-		SessionId: append(make([]byte, 15), 1), Sequence: 4,
-	}}}
 	snapshot := wal.CursorState{Endpoints: map[string]*wal.EndpointState{
 		"primary": {Reliable: true, Cursors: map[string]uint64{session: 4}, Activations: map[string]uint64{session: 1}},
 		"slow":    {Reliable: true, Cursors: map[string]uint64{session: 3}, Activations: map[string]uint64{session: 1}},
 	}}
-	if recordAckedBy(snapshot, record) {
+	if recordAckedBy(snapshot, session, 4, 4) {
 		t.Fatal("lagging reliable sink should block reclaim")
 	}
 	snapshot.Endpoints["slow"].Cursors[session] = 4
-	if !recordAckedBy(snapshot, record) {
+	if !recordAckedBy(snapshot, session, 4, 4) {
 		t.Fatal("all reliable sinks caught up should allow reclaim")
 	}
+}
+
+func TestRunControlJobRejectsWhenFull(t *testing.T) {
+	manager := &telemetryManager{}
+	jobs := make(chan struct{}, 1)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	if !manager.runControlJob(jobs, func() {
+		close(started)
+		<-release
+		close(done)
+	}) {
+		t.Fatal("first job should acquire")
+	}
+	<-started
+	if manager.runControlJob(jobs, func() {}) {
+		t.Fatal("second job should be rejected")
+	}
+	close(release)
+	<-done
 }
 
 func TestPressureRollupAggregatesOneMinuteWithoutNegativeCounters(t *testing.T) {

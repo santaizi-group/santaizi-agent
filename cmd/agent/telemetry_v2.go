@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ import (
 
 const telemetryProtocolVersion = "2"
 const sinkRTTInterval = 15 * time.Second
+const maxConcurrentControlJobs = 16
 
 type endpointWorker struct {
 	endpoint        *pb.TelemetryEndpoint
@@ -226,11 +228,13 @@ func (m *telemetryManager) collectLoop() {
 			m.publishHost(m.nextHost())
 		case <-gcTicker.C:
 			snapshot := m.state.Snapshot()
-			if _, err := m.wal.Reclaim(func(record *pb.TelemetryRecord) bool {
-				return recordAckedBy(snapshot, record)
+			if _, err := m.wal.Reclaim(func(session string, start, end uint64) bool {
+				return recordAckedBy(snapshot, session, start, end)
 			}); err != nil {
 				printf("回收探测 WAL 失败: %v", err)
 			}
+			m.pruneStaleSessions()
+			m.logMemoryIfDebug()
 		}
 	}
 }
@@ -569,10 +573,8 @@ func (m *telemetryManager) controlLoop() {
 		if err := m.controlOnce(); err != nil && !errors.Is(err, context.Canceled) {
 			printf("V2 控制流断开: %v", err)
 		}
-		select {
-		case <-m.ctx.Done():
+		if !waitContext(m.ctx, delayWhenError) {
 			return
-		case <-time.After(delayWhenError):
 		}
 	}
 }
@@ -606,19 +608,25 @@ func (m *telemetryManager) controlOnConn(conn *grpc.ClientConn, attempt *dialAtt
 		return err
 	}
 	attempt.Remember()
-	recv := make(chan *pb.PrimaryControlResponse)
+	connCtx, connCancel := context.WithCancel(m.ctx)
+	defer connCancel()
+	recv := make(chan *pb.PrimaryControlResponse, 1)
 	recvErr := make(chan error, 1)
 	asyncErr := make(chan error, 1)
+	jobs := make(chan struct{}, maxConcurrentControlJobs)
 	go func() {
 		for {
 			response, err := stream.Recv()
 			if err != nil {
-				recvErr <- err
+				select {
+				case recvErr <- err:
+				case <-connCtx.Done():
+				}
 				return
 			}
 			select {
 			case recv <- response:
-			case <-m.ctx.Done():
+			case <-connCtx.Done():
 				return
 			}
 		}
@@ -655,9 +663,7 @@ func (m *telemetryManager) controlOnConn(conn *grpc.ClientConn, attempt *dialAtt
 				m.reconcileWorkers()
 			case *pb.PrimaryControlResponse_ProbeRequest:
 				request := proto.Clone(body.ProbeRequest).(*pb.ProbeRequest)
-				m.wg.Add(1)
-				go func() {
-					defer m.wg.Done()
+				if !m.runControlJob(jobs, func() {
 					result := executeProbe(request)
 					if err := send(&pb.AgentControlRequest{Body: &pb.AgentControlRequest_ProbeResult{ProbeResult: result}}); err != nil {
 						select {
@@ -665,12 +671,16 @@ func (m *telemetryManager) controlOnConn(conn *grpc.ClientConn, attempt *dialAtt
 						default:
 						}
 					}
-				}()
+				}) {
+					if err := send(&pb.AgentControlRequest{Body: &pb.AgentControlRequest_ProbeResult{ProbeResult: &pb.ProbeResult{
+						ProbeId: request.GetProbeId(), Error: "too many concurrent probes", CompletedAtUnixNano: time.Now().UnixNano(),
+					}}}); err != nil {
+						return err
+					}
+				}
 			case *pb.PrimaryControlResponse_NatOpenRequest:
 				request := proto.Clone(body.NatOpenRequest).(*pb.NATOpenRequest)
-				m.wg.Add(1)
-				go func() {
-					defer m.wg.Done()
+				if !m.runControlJob(jobs, func() {
 					result := &pb.NATOpenResult{StreamId: request.GetStreamId()}
 					if err := m.startNAT(request); err != nil {
 						result.Error = err.Error()
@@ -683,7 +693,13 @@ func (m *telemetryManager) controlOnConn(conn *grpc.ClientConn, attempt *dialAtt
 						default:
 						}
 					}
-				}()
+				}) {
+					if err := send(&pb.AgentControlRequest{Body: &pb.AgentControlRequest_NatOpenResult{NatOpenResult: &pb.NATOpenResult{
+						StreamId: request.GetStreamId(), Error: "too many concurrent NAT streams",
+					}}}); err != nil {
+						return err
+					}
+				}
 			}
 		case <-runtimeTicker.C:
 			if err := send(&pb.AgentControlRequest{Body: &pb.AgentControlRequest_Runtime{Runtime: m.runtimeSnapshot()}}); err != nil {
@@ -773,10 +789,8 @@ func (m *telemetryManager) sinkLoop(ctx context.Context, worker *endpointWorker)
 		if err := m.sinkOnce(ctx, worker); err != nil && !errors.Is(err, context.Canceled) {
 			m.setSinkError(worker.endpoint, err)
 		}
-		select {
-		case <-ctx.Done():
+		if !waitContext(ctx, delayWhenError) {
 			return
-		case <-time.After(delayWhenError):
 		}
 	}
 }
@@ -906,6 +920,61 @@ func durationMilliseconds(d time.Duration) float64 {
 	return float64(d) / float64(time.Millisecond)
 }
 
+func waitContext(ctx context.Context, d time.Duration) bool {
+	if ctx == nil {
+		return false
+	}
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (m *telemetryManager) runControlJob(jobs chan struct{}, fn func()) bool {
+	select {
+	case jobs <- struct{}{}:
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			defer func() { <-jobs }()
+			fn()
+		}()
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *telemetryManager) pruneStaleSessions() {
+	keep := m.wal.DurableHeads()
+	keepSet := make(map[string]bool, len(keep)+1)
+	for session := range keep {
+		keepSet[session] = true
+	}
+	keepSet[hex.EncodeToString(m.session.ID[:])] = true
+	if err := m.state.PruneSessions(keepSet); err != nil {
+		printf("裁剪探测游标失败: %v", err)
+	}
+}
+
+func (m *telemetryManager) logMemoryIfDebug() {
+	if !agentConfig.Debug {
+		return
+	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	walBytes, frames, sessions := m.wal.Stats()
+	printf("内存 heap_alloc=%d heap_inuse=%d sys=%d wal_bytes=%d wal_frames=%d sessions=%d",
+		ms.HeapAlloc, ms.HeapInuse, ms.Sys, walBytes, frames, sessions)
+}
+
 func (m *telemetryManager) pendingFor(endpointID string, limit int) ([]*pb.TelemetryRecord, error) {
 	endpoint := m.state.Endpoint(endpointID)
 	if endpoint == nil || !endpoint.Reliable {
@@ -916,8 +985,7 @@ func (m *telemetryManager) pendingFor(endpointID string, limit int) ([]*pb.Telem
 	}) {
 		return nil, nil
 	}
-	return m.wal.CollectPending(func(record *pb.TelemetryRecord) bool {
-		sessionID, start, end := wal.RecordRange(record)
+	return m.wal.CollectPending(func(sessionID string, start, end uint64) bool {
 		return recordVisibleTo(endpoint, sessionID, start, end)
 	}, limit), nil
 }
@@ -958,9 +1026,8 @@ func recordVisibleTo(endpoint *wal.EndpointState, sessionID string, start, end u
 	return end >= activation && end > endpoint.Cursors[sessionID]
 }
 
-func recordAckedBy(snapshot wal.CursorState, record *pb.TelemetryRecord) bool {
-	sessionID, _, end := wal.RecordRange(record)
-	if sessionID == "" {
+func recordAckedBy(snapshot wal.CursorState, sessionID string, start, end uint64) bool {
+	if sessionID == "" || start > end {
 		return false
 	}
 	obligated := false

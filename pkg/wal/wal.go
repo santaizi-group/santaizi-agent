@@ -29,6 +29,11 @@ const (
 	DefaultSegmentSize = int64(8 << 20)
 	DefaultMaxSize     = int64(256 << 20)
 	defaultReserve     = int64(1 << 20)
+
+	frameKindEvent uint8 = 1
+	frameKindGap   uint8 = 2
+
+	maxPendingCap = 1024
 )
 
 var frameCRC = crc32.MakeTable(crc32.Castagnoli)
@@ -96,13 +101,34 @@ type segmentManifest struct {
 	Ranges map[string]SequenceRange `json:"ranges"`
 }
 
+// frameRef is a durable-frame index entry. Recover/sync keep these instead of
+// decoded protobuf objects. Layout is 32 bytes with alignment (plan estimate
+// was 24); an 8MiB segment of ~4.6e4 frames is ~1.4MiB vs ~26MiB of proto.
+type frameRef struct {
+	offset  int64
+	length  uint32
+	session uint16
+	kind    uint8
+	_       uint8
+	start   uint64
+	end     uint64
+}
+
+type pendingWrite struct {
+	offset int64
+	length uint32
+	record *pb.TelemetryRecord
+}
+
 type segment struct {
 	id          uint64
 	path        string
 	size        int64
 	durableSize int64
 	ranges      map[string]SequenceRange
-	records     []*pb.TelemetryRecord
+	sessions    []string
+	frames      []frameRef
+	reader      *os.File
 }
 
 type WAL struct {
@@ -115,7 +141,7 @@ type WAL struct {
 	unsynced     int
 	total        int64
 	issues       []RecoveryIssue
-	pending      []*pb.TelemetryRecord
+	pending      []pendingWrite
 	durableHeads map[string]uint64
 
 	stopCh chan struct{}
@@ -132,9 +158,11 @@ func Open(cfg Config) (*WAL, error) {
 	}
 	w := &WAL{cfg: cfg, stopCh: make(chan struct{}), doneCh: make(chan struct{}), durableHeads: make(map[string]uint64)}
 	if err := w.recover(); err != nil {
+		w.closeReaders()
 		return nil, err
 	}
 	if err := w.openActive(); err != nil {
+		w.closeReaders()
 		return nil, err
 	}
 	go w.syncLoop()
@@ -157,6 +185,26 @@ func (w *WAL) Size() int64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.total
+}
+
+// Stats returns durable byte size, indexed frame count, and distinct session count.
+func (w *WAL) Stats() (bytes int64, frames int, sessions int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	bytes = w.total
+	seen := make(map[string]struct{}, len(w.durableHeads))
+	for _, item := range w.segments {
+		frames += len(item.frames)
+		for _, session := range item.sessions {
+			if session != "" {
+				seen[session] = struct{}{}
+			}
+		}
+	}
+	for session := range w.durableHeads {
+		seen[session] = struct{}{}
+	}
+	return bytes, frames, len(seen)
 }
 
 func pressureFor(size, max int64) Pressure {
@@ -217,10 +265,11 @@ func (w *WAL) Append(record *pb.TelemetryRecord, priority pb.TelemetryPriority) 
 		return err
 	}
 	active := w.segments[len(w.segments)-1]
+	offset := active.size
 	active.size += frameSize
 	w.total += frameSize
 	w.unsynced++
-	w.pending = append(w.pending, record)
+	w.pending = append(w.pending, pendingWrite{offset: offset, length: uint32(len(payload)), record: record})
 	addRecordRange(active, record)
 	if w.unsynced >= w.cfg.FsyncRecords {
 		return w.syncLocked()
@@ -249,11 +298,22 @@ func (w *WAL) syncLocked() error {
 		return err
 	}
 	active.durableSize = active.size
-	active.records = append(active.records, w.pending...)
-	for _, record := range w.pending {
-		w.noteDurable(record)
+	for _, item := range w.pending {
+		session, start, end := RecordRange(item.record)
+		active.frames = append(active.frames, frameRef{
+			offset:  item.offset,
+			length:  item.length,
+			session: active.internSession(session),
+			kind:    kindOf(item.record),
+			start:   start,
+			end:     end,
+		})
+		w.noteDurable(item.record)
 	}
 	w.pending = w.pending[:0]
+	if cap(w.pending) > maxPendingCap {
+		w.pending = nil
+	}
 	w.unsynced = 0
 	return nil
 }
@@ -263,11 +323,17 @@ func (w *WAL) ReadDurable() ([]*pb.TelemetryRecord, error) {
 	defer w.mu.Unlock()
 	var n int
 	for _, item := range w.segments {
-		n += len(item.records)
+		n += len(item.frames)
 	}
 	records := make([]*pb.TelemetryRecord, 0, n)
 	for _, item := range w.segments {
-		records = append(records, item.records...)
+		for _, frame := range item.frames {
+			record, err := item.readRecord(frame)
+			if err != nil {
+				return records, err
+			}
+			records = append(records, record)
+		}
 	}
 	return records, nil
 }
@@ -293,7 +359,7 @@ func (w *WAL) HasPending(visible func(session string, maxSeq uint64) bool) bool 
 	return false
 }
 
-func (w *WAL) CollectPending(match func(*pb.TelemetryRecord) bool, limit int) []*pb.TelemetryRecord {
+func (w *WAL) CollectPending(match func(session string, start, end uint64) bool, limit int) []*pb.TelemetryRecord {
 	if limit <= 0 {
 		return nil
 	}
@@ -301,8 +367,12 @@ func (w *WAL) CollectPending(match func(*pb.TelemetryRecord) bool, limit int) []
 	defer w.mu.Unlock()
 	pending := make([]*pb.TelemetryRecord, 0, limit)
 	for _, item := range w.segments {
-		for _, record := range item.records {
-			if !match(record) {
+		for _, frame := range item.frames {
+			if !match(item.sessionOf(frame), frame.start, frame.end) {
+				continue
+			}
+			record, err := item.readRecord(frame)
+			if err != nil {
 				continue
 			}
 			pending = append(pending, record)
@@ -316,6 +386,10 @@ func (w *WAL) CollectPending(match func(*pb.TelemetryRecord) bool, limit int) []
 
 func (w *WAL) noteDurable(record *pb.TelemetryRecord) {
 	session, _, end := RecordRange(record)
+	w.noteDurableSession(session, end)
+}
+
+func (w *WAL) noteDurableSession(session string, end uint64) {
 	if session == "" {
 		return
 	}
@@ -324,9 +398,25 @@ func (w *WAL) noteDurable(record *pb.TelemetryRecord) {
 	}
 }
 
+func (w *WAL) rebuildDurableHeadsLocked() {
+	heads := make(map[string]uint64)
+	for _, item := range w.segments {
+		for _, frame := range item.frames {
+			session := item.sessionOf(frame)
+			if session == "" {
+				continue
+			}
+			if frame.end > heads[session] {
+				heads[session] = frame.end
+			}
+		}
+	}
+	w.durableHeads = heads
+}
+
 // Reclaim removes only fully acknowledged, inactive segments. It never rewrites
 // records, so a crash cannot turn garbage collection into a sequence hole.
-func (w *WAL) Reclaim(acknowledged func(*pb.TelemetryRecord) bool) (int64, error) {
+func (w *WAL) Reclaim(acknowledged func(session string, start, end uint64) bool) (int64, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := w.syncLocked(); err != nil {
@@ -339,17 +429,10 @@ func (w *WAL) Reclaim(acknowledged func(*pb.TelemetryRecord) bool) (int64, error
 			kept = append(kept, item)
 			continue
 		}
-		records := item.records
-		if len(records) == 0 && item.durableSize > 0 {
-			scanned, _, err := scanFile(item.path, item.durableSize)
-			if err != nil {
-				return reclaimed, err
-			}
-			records = scanned
-		}
-		allAcknowledged := len(records) > 0
-		for _, record := range records {
-			if !acknowledged(record) {
+		allAcknowledged := len(item.ranges) > 0
+		for _, sequenceRange := range item.ranges {
+			session := hex.EncodeToString(sequenceRange.SessionID)
+			if !acknowledged(session, sequenceRange.StartSequence, sequenceRange.EndSequence) {
 				allAcknowledged = false
 				break
 			}
@@ -358,6 +441,7 @@ func (w *WAL) Reclaim(acknowledged func(*pb.TelemetryRecord) bool) (int64, error
 			kept = append(kept, item)
 			continue
 		}
+		item.closeReader()
 		if err := os.Remove(item.path); err != nil {
 			return reclaimed, err
 		}
@@ -368,6 +452,7 @@ func (w *WAL) Reclaim(acknowledged func(*pb.TelemetryRecord) bool) (int64, error
 	}
 	w.segments = kept
 	w.total -= reclaimed
+	w.rebuildDurableHeadsLocked()
 	return reclaimed, nil
 }
 
@@ -381,10 +466,18 @@ func (w *WAL) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := w.syncLocked(); err != nil {
-		_ = w.active.Close()
+		if w.active != nil {
+			_ = w.active.Close()
+		}
+		w.closeReadersLocked()
 		return err
 	}
-	return w.active.Close()
+	var err error
+	if w.active != nil {
+		err = w.active.Close()
+	}
+	w.closeReadersLocked()
+	return err
 }
 
 func (w *WAL) syncLoop() {
@@ -421,8 +514,8 @@ func (w *WAL) recover() error {
 		if err != nil {
 			return err
 		}
-		records, validSize, scanErr := scanFile(path, info.Size())
-		ranges := rangesFromRecords(records)
+		frames, validSize, scanErr := scanFile(path, info.Size())
+		ranges := rangesFromScanned(frames)
 		if scanErr != nil {
 			if errors.Is(scanErr, io.ErrUnexpectedEOF) && i == len(paths)-1 {
 				if err := os.Truncate(path, validSize); err != nil {
@@ -449,17 +542,33 @@ func (w *WAL) recover() error {
 		if err != nil {
 			return err
 		}
-		item := &segment{id: id, path: path, size: info.Size(), durableSize: info.Size(), ranges: ranges, records: records}
-		for _, record := range records {
-			w.noteDurable(record)
-		}
+		item := &segment{id: id, path: path, size: info.Size(), durableSize: info.Size(), ranges: ranges}
+		w.ingestScanned(item, frames)
 		if err := writeManifest(path+".meta", ranges); err != nil {
+			return err
+		}
+		if err := item.openReader(); err != nil {
 			return err
 		}
 		w.segments = append(w.segments, item)
 		w.total += item.size
 	}
 	return nil
+}
+
+func (w *WAL) ingestScanned(item *segment, frames []scannedFrame) {
+	for _, frame := range frames {
+		session := hex.EncodeToString(frame.session)
+		item.frames = append(item.frames, frameRef{
+			offset:  frame.offset,
+			length:  frame.length,
+			session: item.internSession(session),
+			kind:    frame.kind,
+			start:   frame.start,
+			end:     frame.end,
+		})
+		w.noteDurableSession(session, frame.end)
+	}
 }
 
 func (w *WAL) openActive() error {
@@ -476,7 +585,7 @@ func (w *WAL) openActive() error {
 	}
 	w.active = file
 	w.buffer = bufio.NewWriterSize(file, 64<<10)
-	return nil
+	return item.openReader()
 }
 
 func (w *WAL) rotateLocked() error {
@@ -495,7 +604,19 @@ func (w *WAL) rotateLocked() error {
 	}
 	w.active = file
 	w.buffer = bufio.NewWriterSize(file, 64<<10)
-	return nil
+	return item.openReader()
+}
+
+func (w *WAL) closeReaders() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closeReadersLocked()
+}
+
+func (w *WAL) closeReadersLocked() {
+	for _, item := range w.segments {
+		item.closeReader()
+	}
 }
 
 func RecordRange(record *pb.TelemetryRecord) (string, uint64, uint64) {
@@ -508,16 +629,27 @@ func RecordRange(record *pb.TelemetryRecord) (string, uint64, uint64) {
 	return "", 0, 0
 }
 
-func addRecordRange(item *segment, record *pb.TelemetryRecord) {
-	if item.ranges == nil {
-		item.ranges = make(map[string]SequenceRange)
+func kindOf(record *pb.TelemetryRecord) uint8 {
+	if record.GetGap() != nil {
+		return frameKindGap
 	}
+	return frameKindEvent
+}
+
+func addRecordRange(item *segment, record *pb.TelemetryRecord) {
 	var nodeUUID, sessionID []byte
 	var start, end uint64
 	if event := record.GetEvent(); event != nil {
 		nodeUUID, sessionID, start, end = event.GetNodeUuid(), event.GetSessionId(), event.GetSequence(), event.GetSequence()
 	} else if gap := record.GetGap(); gap != nil {
 		nodeUUID, sessionID, start, end = gap.GetNodeUuid(), gap.GetSessionId(), gap.GetStartSequence(), gap.GetEndSequence()
+	}
+	addRawRange(item, nodeUUID, sessionID, start, end)
+}
+
+func addRawRange(item *segment, nodeUUID, sessionID []byte, start, end uint64) {
+	if item.ranges == nil {
+		item.ranges = make(map[string]SequenceRange)
 	}
 	if len(nodeUUID) != 16 || len(sessionID) != 16 || start == 0 || end < start {
 		return
@@ -537,10 +669,10 @@ func addRecordRange(item *segment, record *pb.TelemetryRecord) {
 	item.ranges[key] = current
 }
 
-func rangesFromRecords(records []*pb.TelemetryRecord) map[string]SequenceRange {
+func rangesFromScanned(frames []scannedFrame) map[string]SequenceRange {
 	item := &segment{ranges: make(map[string]SequenceRange)}
-	for _, record := range records {
-		addRecordRange(item, record)
+	for _, frame := range frames {
+		addRawRange(item, frame.nodeUUID, frame.session, frame.start, frame.end)
 	}
 	return item.ranges
 }
@@ -610,44 +742,118 @@ func segmentID(name string) (uint64, error) {
 	return strconv.ParseUint(strings.TrimSuffix(name, ".seg"), 10, 64)
 }
 
-func scanFile(path string, limit int64) ([]*pb.TelemetryRecord, int64, error) {
+type scannedFrame struct {
+	offset   int64
+	length   uint32
+	kind     uint8
+	start    uint64
+	end      uint64
+	nodeUUID []byte
+	session  []byte
+}
+
+func scanFile(path string, limit int64) ([]scannedFrame, int64, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer file.Close()
 	reader := io.LimitReader(file, limit)
-	var records []*pb.TelemetryRecord
+	var frames []scannedFrame
 	var offset int64
 	for offset < limit {
 		var header [frameHeaderSize]byte
 		n, err := io.ReadFull(reader, header[:])
 		if err != nil {
 			if errors.Is(err, io.EOF) && n == 0 {
-				return records, offset, nil
+				return frames, offset, nil
 			}
-			return records, offset, io.ErrUnexpectedEOF
+			return frames, offset, io.ErrUnexpectedEOF
 		}
 		if binary.BigEndian.Uint32(header[0:4]) != frameMagic || binary.BigEndian.Uint16(header[4:6]) != frameVersion {
-			return records, offset, fmt.Errorf("invalid wal frame header at offset %d", offset)
+			return frames, offset, fmt.Errorf("invalid wal frame header at offset %d", offset)
 		}
 		length := binary.BigEndian.Uint32(header[8:12])
 		if length == 0 || int64(length) > DefaultSegmentSize*2 {
-			return records, offset, fmt.Errorf("invalid wal frame length %d", length)
+			return frames, offset, fmt.Errorf("invalid wal frame length %d", length)
 		}
 		payload := make([]byte, length)
 		if _, err := io.ReadFull(reader, payload); err != nil {
-			return records, offset, io.ErrUnexpectedEOF
+			return frames, offset, io.ErrUnexpectedEOF
 		}
 		if crc32.Checksum(payload, frameCRC) != binary.BigEndian.Uint32(header[12:16]) {
-			return records, offset, fmt.Errorf("wal checksum mismatch at offset %d", offset)
+			return frames, offset, fmt.Errorf("wal checksum mismatch at offset %d", offset)
 		}
 		record := new(pb.TelemetryRecord)
 		if err := proto.Unmarshal(payload, record); err != nil {
-			return records, offset, fmt.Errorf("decode wal record at offset %d: %w", offset, err)
+			return frames, offset, fmt.Errorf("decode wal record at offset %d: %w", offset, err)
 		}
-		records = append(records, record)
+		var nodeUUID, sessionID []byte
+		var start, end uint64
+		kind := frameKindEvent
+		if event := record.GetEvent(); event != nil {
+			nodeUUID, sessionID, start, end = event.GetNodeUuid(), event.GetSessionId(), event.GetSequence(), event.GetSequence()
+		} else if gap := record.GetGap(); gap != nil {
+			kind = frameKindGap
+			nodeUUID, sessionID, start, end = gap.GetNodeUuid(), gap.GetSessionId(), gap.GetStartSequence(), gap.GetEndSequence()
+		}
+		frames = append(frames, scannedFrame{
+			offset: offset, length: length, kind: kind, start: start, end: end,
+			nodeUUID: append([]byte(nil), nodeUUID...), session: append([]byte(nil), sessionID...),
+		})
 		offset += int64(frameHeaderSize) + int64(length)
 	}
-	return records, offset, nil
+	return frames, offset, nil
+}
+
+func (item *segment) internSession(session string) uint16 {
+	for i, existing := range item.sessions {
+		if existing == session {
+			return uint16(i)
+		}
+	}
+	item.sessions = append(item.sessions, session)
+	return uint16(len(item.sessions) - 1)
+}
+
+func (item *segment) sessionOf(frame frameRef) string {
+	if int(frame.session) >= len(item.sessions) {
+		return ""
+	}
+	return item.sessions[frame.session]
+}
+
+func (item *segment) openReader() error {
+	if item.reader != nil {
+		return nil
+	}
+	file, err := os.Open(item.path)
+	if err != nil {
+		return err
+	}
+	item.reader = file
+	return nil
+}
+
+func (item *segment) closeReader() {
+	if item.reader == nil {
+		return
+	}
+	_ = item.reader.Close()
+	item.reader = nil
+}
+
+func (item *segment) readRecord(frame frameRef) (*pb.TelemetryRecord, error) {
+	if err := item.openReader(); err != nil {
+		return nil, err
+	}
+	payload := make([]byte, frame.length)
+	if _, err := item.reader.ReadAt(payload, frame.offset+frameHeaderSize); err != nil {
+		return nil, err
+	}
+	record := new(pb.TelemetryRecord)
+	if err := proto.Unmarshal(payload, record); err != nil {
+		return nil, err
+	}
+	return record, nil
 }

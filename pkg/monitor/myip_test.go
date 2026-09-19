@@ -1,10 +1,30 @@
 package monitor
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
+
+	"github.com/hi2shark/santaizi-agent/model"
 )
+
+func TestFetchIPLimitsOversizedBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		_, _ = response.Write([]byte("ip=192.0.2.10\nloc=HK\n"))
+		_, _ = response.Write(make([]byte, 70<<10))
+	}))
+	defer server.Close()
+
+	original := httpClientV4
+	httpClientV4 = server.Client()
+	t.Cleanup(func() { httpClientV4 = original })
+	got := fetchIP(context.Background(), []string{server.URL}, false)
+	if got.IP != "192.0.2.10" {
+		t.Fatalf("fetchIP().IP=%q, want 192.0.2.10", got.IP)
+	}
+}
 
 func TestFetchIPUsesConfiguredEndpoint(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
@@ -18,12 +38,30 @@ func TestFetchIPUsesConfiguredEndpoint(t *testing.T) {
 	original := httpClientV4
 	httpClientV4 = server.Client()
 	t.Cleanup(func() { httpClientV4 = original })
-	got := fetchIP([]string{server.URL}, false)
+	got := fetchIP(context.Background(), []string{server.URL}, false)
 	if got.IP != "192.0.2.10" {
 		t.Fatalf("fetchIP().IP=%q, want 192.0.2.10", got.IP)
 	}
 	if got.Loc != "HK" {
 		t.Fatalf("fetchIP().Loc=%q, want HK", got.Loc)
+	}
+}
+
+func TestUpdateIPStopsOnCancel(t *testing.T) {
+	original := agentConfig
+	agentConfig = &model.AgentConfig{}
+	t.Cleanup(func() { agentConfig = original })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		UpdateIP(ctx, false, 1)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("UpdateIP did not return after cancel")
 	}
 }
 

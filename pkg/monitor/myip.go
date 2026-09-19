@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -41,34 +42,62 @@ func ConfigureIPReport(iface, countryCode string) {
 	agentConfig.NICAllowlist = map[string]bool{iface: true}
 }
 
-// UpdateIP 按设置时间间隔更新IP地址的缓存
-func UpdateIP(useIPv6CountryCode bool, period uint32) {
+// UpdateIP 按设置时间间隔更新IP地址的缓存。ctx 取消后返回，避免服务重启叠 goroutine。
+func UpdateIP(ctx context.Context, useIPv6CountryCode bool, period uint32) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for {
-		util.Println(agentConfig.Debug, "正在更新本地缓存IP信息")
+		if ctx.Err() != nil {
+			return
+		}
+		debug := false
+		if agentConfig != nil {
+			debug = agentConfig.Debug
+		}
+		util.Println(debug, "正在更新本地缓存IP信息")
 		wg := new(sync.WaitGroup)
 		wg.Add(2)
 		var ipv4, ipv6 publicAddress
 		go func() {
 			defer wg.Done()
-			ipv4 = fetchIP(cfList, false)
+			ipv4 = fetchIP(ctx, cfList, false)
 		}()
 		go func() {
 			defer wg.Done()
-			ipv6 = fetchIP(cfList, true)
+			ipv6 = fetchIP(ctx, cfList, true)
 		}()
 		wg.Wait()
 
 		if ipv4.IP == "" && ipv6.IP == "" {
+			delay := time.Second * time.Duration(period)
 			if period > 60 {
-				time.Sleep(time.Minute)
-			} else {
-				time.Sleep(time.Second * time.Duration(period))
+				delay = time.Minute
+			}
+			if !sleepContext(ctx, delay) {
+				return
 			}
 			continue
 		}
 
 		applyPublicAddresses(ipv4, ipv6, useIPv6CountryCode)
-		time.Sleep(time.Second * time.Duration(period))
+		if !sleepContext(ctx, time.Second*time.Duration(period)) {
+			return
+		}
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -97,7 +126,7 @@ func applyPublicAddresses(ipv4, ipv6 publicAddress, useIPv6CountryCode bool) {
 	}
 }
 
-func fetchIP(servers []string, isV6 bool) publicAddress {
+func fetchIP(ctx context.Context, servers []string, isV6 bool) publicAddress {
 	var found publicAddress
 	var resp *http.Response
 	var err error
@@ -105,20 +134,24 @@ func fetchIP(servers []string, isV6 bool) publicAddress {
 	// 双栈支持参差不齐，不能随机请求，有些 IPv6 取不到 IP
 	for i := 0; i < len(servers); i++ {
 		if isV6 {
-			resp, err = httpGetWithUA(httpClientV6, servers[i])
+			resp, err = httpGetWithUA(ctx, httpClientV6, servers[i])
 		} else {
-			resp, err = httpGetWithUA(httpClientV4, servers[i])
+			resp, err = httpGetWithUA(ctx, httpClientV4, servers[i])
 		}
 		// 遇到单栈机器提前退出
 		if err != nil && strings.Contains(err.Error(), "no route to host") {
+			closeHTTPBody(resp)
 			return found
 		}
-		if err == nil {
-			body, err := io.ReadAll(resp.Body)
+		if resp != nil {
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
 			if err != nil {
 				continue
 			}
-			resp.Body.Close()
+			if readErr != nil {
+				continue
+			}
 			ip, loc := parseCloudflareTrace(string(body))
 			// 没取到 v6 IP
 			if isV6 && !strings.Contains(ip, ":") {
@@ -162,8 +195,19 @@ func normalizeTraceLoc(loc string) string {
 	return code
 }
 
-func httpGetWithUA(client *http.Client, url string) (*http.Response, error) {
-	req, err := http.NewRequest("GET", url, nil)
+func closeHTTPBody(resp *http.Response) {
+	if resp == nil || resp.Body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+}
+
+func httpGetWithUA(ctx context.Context, client *http.Client, url string) (*http.Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -303,7 +304,12 @@ func applyCapabilityFlags(cmd *cobra.Command) {
 	}
 }
 
+const defaultMemoryLimit = 192 << 20
+
 func run() {
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(defaultMemoryLimit)
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	runCancelMu.Lock()
 	runCancel = cancel
@@ -317,7 +323,7 @@ func run() {
 
 	auth := model.AuthHandler{ClientSecret: agentCliParam.ClientSecret}
 	if agentConfig.Capabilities.IPReport {
-		go monitor.UpdateIP(agentCliParam.UseIPv6CountryCode, agentCliParam.IPReportPeriod)
+		go monitor.UpdateIP(ctx, agentCliParam.UseIPv6CountryCode, agentCliParam.IPReportPeriod)
 	}
 	manager, err := startV2Telemetry(ctx, auth)
 	if err != nil {

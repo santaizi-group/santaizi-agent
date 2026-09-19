@@ -128,7 +128,15 @@ func getPendingConnectionID(dest string, alpnIsH2 bool) pendingConnKey {
 
 func (r *uTLSHTTPRoundTripperImpl) putConn(addr string, alpnIsH2 bool, conn net.Conn) {
 	connId := getPendingConnectionID(addr, alpnIsH2)
-	r.pendingConn[connId] = newUnclaimedConnection(conn, time.Minute)
+	r.pendingConn[connId] = newUnclaimedConnection(conn, time.Minute, r, connId)
+}
+
+func (r *uTLSHTTPRoundTripperImpl) removePending(key pendingConnKey, conn *unclaimedConnection) {
+	r.accessDialingConnection.Lock()
+	defer r.accessDialingConnection.Unlock()
+	if r.pendingConn[key] == conn {
+		delete(r.pendingConn, key)
+	}
 }
 
 func (r *uTLSHTTPRoundTripperImpl) getConn(addr string, alpnIsH2 bool) net.Conn {
@@ -233,17 +241,24 @@ func (r *uTLSHTTPRoundTripperImpl) init() {
 		},
 		MaxReadFrameSize:          16384,
 		MaxDecoderHeaderTableSize: uint32(rand.Intn(max-min) + min),
+		IdleConnTimeout:           90 * time.Second,
+		ReadIdleTimeout:           30 * time.Second,
 	}
 	r.httpsH1Transport = &http.Transport{
 		DialTLSContext: func(ctx context.Context, network string, addr string) (net.Conn, error) {
 			return r.dialOrGetTLSWithExpectedALPN(ctx, addr, false)
 		},
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     90 * time.Second,
 	}
 }
 
-func newUnclaimedConnection(conn net.Conn, expireTime time.Duration) *unclaimedConnection {
+func newUnclaimedConnection(conn net.Conn, expireTime time.Duration, owner *uTLSHTTPRoundTripperImpl, key pendingConnKey) *unclaimedConnection {
 	c := &unclaimedConnection{
-		Conn: conn,
+		Conn:  conn,
+		owner: owner,
+		key:   key,
 	}
 	time.AfterFunc(expireTime, c.tick)
 	return c
@@ -253,6 +268,8 @@ type unclaimedConnection struct {
 	net.Conn
 	claimed bool
 	access  sync.Mutex
+	owner   *uTLSHTTPRoundTripperImpl
+	key     pendingConnKey
 }
 
 func (c *unclaimedConnection) claimConnection() (net.Conn, error) {
@@ -267,10 +284,19 @@ func (c *unclaimedConnection) claimConnection() (net.Conn, error) {
 
 func (c *unclaimedConnection) tick() {
 	c.access.Lock()
-	defer c.access.Unlock()
-	if !c.claimed {
-		c.claimed = true
-		c.Conn.Close()
-		c.Conn = nil
+	if c.claimed {
+		c.access.Unlock()
+		return
+	}
+	c.claimed = true
+	conn := c.Conn
+	c.Conn = nil
+	owner, key := c.owner, c.key
+	c.access.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if owner != nil {
+		owner.removePending(key, c)
 	}
 }

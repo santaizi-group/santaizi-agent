@@ -98,6 +98,35 @@ func (s *StateStore) RemoveEndpoint(endpointID string) error {
 	return s.saveLocked()
 }
 
+// PruneSessions drops cursor/activation keys that are not in keep.
+// keep should include WAL durable sessions plus the running session.
+func (s *StateStore) PruneSessions(keep map[string]bool) error {
+	if keep == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for _, endpoint := range s.data.Endpoints {
+		for session := range endpoint.Cursors {
+			if !keep[session] {
+				delete(endpoint.Cursors, session)
+				changed = true
+			}
+		}
+		for session := range endpoint.Activations {
+			if !keep[session] {
+				delete(endpoint.Activations, session)
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return s.saveLocked()
+}
+
 func (s *StateStore) UpdateAck(endpointID string, generation uint64, sessionID []byte, ackThrough uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
