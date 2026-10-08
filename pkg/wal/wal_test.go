@@ -5,10 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	pb "github.com/hi2shark/santaizi-agent/proto"
+	"google.golang.org/protobuf/proto"
 )
 
 func testRecord(sequence uint64) *pb.TelemetryRecord {
@@ -21,6 +23,37 @@ func testRecord(sequence uint64) *pb.TelemetryRecord {
 		Priority:  pb.TelemetryPriority_TELEMETRY_PRIORITY_P0_CRITICAL,
 		Payload:   &pb.TelemetryEvent_Heartbeat{Heartbeat: &pb.HeartbeatPayload{}},
 	}}}
+}
+
+func testGap(start, end uint64) *pb.TelemetryRecord {
+	return &pb.TelemetryRecord{Record: &pb.TelemetryRecord_Gap{Gap: &pb.SequenceGap{
+		GapId:         []byte{1},
+		NodeUuid:      make([]byte, 16),
+		SessionId:     append(make([]byte, 15), 1),
+		StartSequence: start,
+		EndSequence:   end,
+	}}}
+}
+
+func testLargeState(sequence uint64, name string) *pb.TelemetryRecord {
+	record := testRecord(sequence)
+	record.GetEvent().Payload = &pb.TelemetryEvent_State{State: &pb.State{
+		Temperatures: []*pb.State_SensorTemperature{{Name: name, Temperature: 40}},
+	}}
+	return record
+}
+
+func countUnmarshal(t *testing.T, fn func()) int {
+	t.Helper()
+	calls := 0
+	prev := unmarshalPayload
+	unmarshalPayload = func(b []byte, m proto.Message) error {
+		calls++
+		return prev(b, m)
+	}
+	defer func() { unmarshalPayload = prev }()
+	fn()
+	return calls
 }
 
 func TestAppendSyncReadAndRecover(t *testing.T) {
@@ -121,6 +154,22 @@ func TestRecoveryQuarantineCarriesManifestRangesForExplicitGap(t *testing.T) {
 	sequenceRange := issues[0].Ranges[0]
 	if sequenceRange.StartSequence != 7 || sequenceRange.EndSequence != 9 {
 		t.Fatalf("range=%#v", sequenceRange)
+	}
+	if _, err := os.Stat(indexPath(path)); !os.IsNotExist(err) {
+		t.Fatalf("index left beside quarantined segment: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var moved bool
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".corrupt-") && strings.HasSuffix(entry.Name(), ".idx") {
+			moved = true
+		}
+	}
+	if !moved {
+		t.Fatal("quarantine did not keep the frame index")
 	}
 }
 
@@ -594,6 +643,306 @@ func TestDurableHeadsRebuildAfterReclaim(t *testing.T) {
 	heads := w.DurableHeads()
 	if len(heads) != 1 || heads[session] == 0 {
 		t.Fatalf("heads=%#v", heads)
+	}
+}
+
+func TestRecoverIndexSkipsUnmarshal(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Open(Config{Dir: dir, MaxSize: 1 << 20, FsyncInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := strings.Repeat("sensor", 11000)
+	if err := w.Append(testLargeState(1, name), pb.TelemetryPriority_TELEMETRY_PRIORITY_P0_CRITICAL); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var opened *WAL
+	calls := countUnmarshal(t, func() {
+		opened, err = Open(Config{Dir: dir, MaxSize: 1 << 20})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	if calls != 0 {
+		t.Fatalf("unmarshal during recover: %d", calls)
+	}
+	got := mustRead(t, opened)
+	if len(got) != 1 || got[0].GetEvent().GetState().GetTemperatures()[0].GetName() != name {
+		t.Fatal("large state was not readable from the indexed frame")
+	}
+}
+
+func TestRecoverWithoutIndexRewritesIndex(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Open(Config{Dir: dir, MaxSize: 1 << 20, FsyncInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for sequence := uint64(1); sequence <= 3; sequence++ {
+		if err := w.Append(testRecord(sequence), pb.TelemetryPriority_TELEMETRY_PRIORITY_P0_CRITICAL); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	idx := indexPath(filepath.Join(dir, segmentName(1)))
+	if err := os.Remove(idx); err != nil {
+		t.Fatal(err)
+	}
+	var opened *WAL
+	calls := countUnmarshal(t, func() {
+		opened, err = Open(Config{Dir: dir, MaxSize: 1 << 20})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	if calls != 0 {
+		t.Fatalf("shallow recover unmarshaled %d records", calls)
+	}
+	info, err := os.Stat(idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != 3*indexRecordSize {
+		t.Fatalf("rewritten index size=%d", info.Size())
+	}
+	if records := mustRead(t, opened); len(records) != 3 {
+		t.Fatalf("recovered=%d", len(records))
+	}
+}
+
+func TestTornIndexTailIsDiscarded(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Open(Config{Dir: dir, MaxSize: 1 << 20, FsyncInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for sequence := uint64(1); sequence <= 2; sequence++ {
+		if err := w.Append(testRecord(sequence), pb.TelemetryPriority_TELEMETRY_PRIORITY_P0_CRITICAL); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	idx := indexPath(filepath.Join(dir, segmentName(1)))
+	file, err := os.OpenFile(idx, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write([]byte{1, 2, 3, 4}); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w, err = Open(Config{Dir: dir, MaxSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if records := mustRead(t, w); len(records) != 2 {
+		t.Fatalf("recovered=%d", len(records))
+	}
+	info, err := os.Stat(idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size()%indexRecordSize != 0 {
+		t.Fatalf("torn tail kept, size=%d", info.Size())
+	}
+}
+
+func TestIndexPastSegmentEndIsDropped(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Open(Config{Dir: dir, MaxSize: 1 << 20, FsyncInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for sequence := uint64(1); sequence <= 3; sequence++ {
+		if err := w.Append(testRecord(sequence), pb.TelemetryPriority_TELEMETRY_PRIORITY_P0_CRITICAL); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	seg := filepath.Join(dir, segmentName(1))
+	info, err := os.Stat(seg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames, _, _, err := loadIndex(indexPath(seg), info.Size())
+	if err != nil || len(frames) != 3 {
+		t.Fatalf("frames=%d err=%v", len(frames), err)
+	}
+	if err := os.Truncate(seg, frames[2].offset); err != nil {
+		t.Fatal(err)
+	}
+	w, err = Open(Config{Dir: dir, MaxSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if records := mustRead(t, w); len(records) != 2 || records[1].GetEvent().GetSequence() != 2 {
+		t.Fatalf("recovered=%d", len(records))
+	}
+	idx, err := os.Stat(indexPath(seg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx.Size() != 2*indexRecordSize {
+		t.Fatalf("index size=%d", idx.Size())
+	}
+}
+
+func TestUnsyncedRecordStaysOutOfIndex(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Open(Config{Dir: dir, MaxSize: 1 << 20, FsyncInterval: time.Hour, FsyncRecords: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.Append(testRecord(1), pb.TelemetryPriority_TELEMETRY_PRIORITY_P0_CRITICAL); err != nil {
+		t.Fatal(err)
+	}
+	idx := indexPath(filepath.Join(dir, segmentName(1)))
+	if _, err := os.Stat(idx); !os.IsNotExist(err) {
+		t.Fatalf("index exists before sync: %v", err)
+	}
+	if err := w.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != indexRecordSize {
+		t.Fatalf("index size=%d", info.Size())
+	}
+}
+
+func TestReclaimRemovesIndex(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Open(Config{Dir: dir, SegmentSize: 180, MaxSize: 1 << 20, FsyncInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for sequence := uint64(1); sequence <= 12; sequence++ {
+		if err := w.Append(testRecord(sequence), pb.TelemetryPriority_TELEMETRY_PRIORITY_P0_CRITICAL); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	session := hex.EncodeToString(append(make([]byte, 15), 1))
+	if _, err := w.Reclaim(func(got string, start, end uint64) bool { return got == session && end <= 8 }); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var segs, idxs int
+	for _, entry := range entries {
+		switch {
+		case strings.HasSuffix(entry.Name(), ".idx"):
+			idxs++
+		case strings.HasSuffix(entry.Name(), ".seg"):
+			segs++
+		}
+	}
+	if segs == 0 || segs != idxs {
+		t.Fatalf("segments=%d indexes=%d", segs, idxs)
+	}
+}
+
+func TestIndexKeepsEventAndGapBounds(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Open(Config{Dir: dir, MaxSize: 1 << 20, FsyncInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Append(testRecord(3), pb.TelemetryPriority_TELEMETRY_PRIORITY_P0_CRITICAL); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Append(testGap(4, 9), pb.TelemetryPriority_TELEMETRY_PRIORITY_P0_CRITICAL); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w, err = Open(Config{Dir: dir, MaxSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	events := w.CollectPending(func(session string, start, end uint64) bool { return start == 3 && end == 3 }, 10)
+	if len(events) != 1 || events[0].GetEvent().GetSequence() != 3 {
+		t.Fatalf("event=%#v", events)
+	}
+	gaps := w.CollectPending(func(session string, start, end uint64) bool { return start == 4 && end == 9 }, 10)
+	if len(gaps) != 1 || gaps[0].GetGap().GetStartSequence() != 4 || gaps[0].GetGap().GetEndSequence() != 9 {
+		t.Fatalf("gap=%#v", gaps)
+	}
+}
+
+func TestLoadIndexDropsDuplicateOffsets(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Open(Config{Dir: dir, MaxSize: 1 << 20, FsyncInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for sequence := uint64(1); sequence <= 2; sequence++ {
+		if err := w.Append(testRecord(sequence), pb.TelemetryPriority_TELEMETRY_PRIORITY_P0_CRITICAL); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	seg := filepath.Join(dir, segmentName(1))
+	idx := indexPath(seg)
+	data, err := os.ReadFile(idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(idx, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(seg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames, _, valid, err := loadIndex(idx, info.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 2 || valid != int64(len(data)*2) {
+		t.Fatalf("frames=%d valid=%d data=%d", len(frames), valid, len(data))
+	}
+	w, err = Open(Config{Dir: dir, MaxSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if records := mustRead(t, w); len(records) != 2 {
+		t.Fatalf("recovered=%d", len(records))
 	}
 }
 

@@ -38,6 +38,10 @@ const (
 
 var frameCRC = crc32.MakeTable(crc32.Castagnoli)
 
+// unmarshalPayload is the only full protobuf decode on the read path.
+// Recover uses the sidecar index or protowire field walk instead.
+var unmarshalPayload = proto.Unmarshal
+
 var (
 	ErrDownsampled = errors.New("wal pressure requires optional telemetry downsampling")
 	ErrNeedsRollup = errors.New("wal pressure requires telemetry rollup")
@@ -294,6 +298,9 @@ func (w *WAL) syncLocked() error {
 		return err
 	}
 	active := w.segments[len(w.segments)-1]
+	if err := appendIndex(indexPath(active.path), framesFromPending(w.pending)); err != nil {
+		return err
+	}
 	if err := writeManifest(active.path+".meta", active.ranges); err != nil {
 		return err
 	}
@@ -448,6 +455,9 @@ func (w *WAL) Reclaim(acknowledged func(session string, start, end uint64) bool)
 		if err := os.Remove(item.path + ".meta"); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return reclaimed, err
 		}
+		if err := os.Remove(indexPath(item.path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return reclaimed, err
+		}
 		reclaimed += item.size
 	}
 	w.segments = kept
@@ -514,13 +524,34 @@ func (w *WAL) recover() error {
 		if err != nil {
 			return err
 		}
-		frames, validSize, scanErr := scanFile(path, info.Size())
+		loaded, covered, validIdx, err := loadIndex(indexPath(path), info.Size())
+		if err != nil {
+			return err
+		}
+		frames := loaded
+		validSize := info.Size()
+		var scanErr error
+		if covered < info.Size() {
+			var tail []scannedFrame
+			tail, validSize, scanErr = scanFile(path, covered, info.Size())
+			frames = append(append([]scannedFrame{}, loaded...), tail...)
+		}
+		if validSize < info.Size() {
+			frames = clipFrames(frames, validSize)
+		}
+		if scanErr == nil && len(loaded) > 0 {
+			if err := verifySegment(path, clipFrames(loaded, validSize)); err != nil {
+				scanErr = err
+			}
+		}
 		ranges := rangesFromScanned(frames)
 		if scanErr != nil {
 			if errors.Is(scanErr, io.ErrUnexpectedEOF) && i == len(paths)-1 {
 				if err := os.Truncate(path, validSize); err != nil {
 					return err
 				}
+				frames = clipFrames(frames, validSize)
+				ranges = rangesFromScanned(frames)
 				w.issues = append(w.issues, RecoveryIssue{Segment: filepath.Base(path), Reason: "truncated_partial_tail"})
 				info, _ = os.Stat(path)
 			} else {
@@ -534,9 +565,15 @@ func (w *WAL) recover() error {
 				if err := os.Rename(path+".meta", quarantine+".meta"); err != nil && !errors.Is(err, os.ErrNotExist) {
 					return err
 				}
+				if err := os.Rename(indexPath(path), quarantine+".idx"); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
 				w.issues = append(w.issues, RecoveryIssue{Segment: filepath.Base(path), Reason: scanErr.Error(), Ranges: rangeValues(ranges)})
 				continue
 			}
+		}
+		if err := syncIndex(indexPath(path), frames, loaded, validIdx); err != nil {
+			return err
 		}
 		id, err := segmentID(filepath.Base(path))
 		if err != nil {
@@ -634,6 +671,28 @@ func kindOf(record *pb.TelemetryRecord) uint8 {
 		return frameKindGap
 	}
 	return frameKindEvent
+}
+
+func recordIdentity(record *pb.TelemetryRecord) (node, session []byte, start, end uint64, kind uint8) {
+	if event := record.GetEvent(); event != nil {
+		return event.GetNodeUuid(), event.GetSessionId(), event.GetSequence(), event.GetSequence(), frameKindEvent
+	}
+	if gap := record.GetGap(); gap != nil {
+		return gap.GetNodeUuid(), gap.GetSessionId(), gap.GetStartSequence(), gap.GetEndSequence(), frameKindGap
+	}
+	return nil, nil, 0, 0, frameKindEvent
+}
+
+func framesFromPending(pending []pendingWrite) []scannedFrame {
+	frames := make([]scannedFrame, 0, len(pending))
+	for _, item := range pending {
+		node, session, start, end, kind := recordIdentity(item.record)
+		frames = append(frames, scannedFrame{
+			offset: item.offset, length: item.length, kind: kind, start: start, end: end,
+			nodeUUID: append([]byte(nil), node...), session: append([]byte(nil), session...),
+		})
+	}
+	return frames
 }
 
 func addRecordRange(item *segment, record *pb.TelemetryRecord) {
@@ -752,15 +811,25 @@ type scannedFrame struct {
 	session  []byte
 }
 
-func scanFile(path string, limit int64) ([]scannedFrame, int64, error) {
+func scanFile(path string, from, limit int64) ([]scannedFrame, int64, error) {
+	if from < 0 {
+		from = 0
+	}
+	if from >= limit {
+		return nil, from, nil
+	}
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, 0, err
+		return nil, from, err
 	}
 	defer file.Close()
-	reader := io.LimitReader(file, limit)
+	if _, err := file.Seek(from, io.SeekStart); err != nil {
+		return nil, from, err
+	}
+	reader := io.LimitReader(file, limit-from)
 	var frames []scannedFrame
-	var offset int64
+	var payload []byte
+	offset := from
 	for offset < limit {
 		var header [frameHeaderSize]byte
 		n, err := io.ReadFull(reader, header[:])
@@ -777,29 +846,24 @@ func scanFile(path string, limit int64) ([]scannedFrame, int64, error) {
 		if length == 0 || int64(length) > DefaultSegmentSize*2 {
 			return frames, offset, fmt.Errorf("invalid wal frame length %d", length)
 		}
-		payload := make([]byte, length)
+		if cap(payload) < int(length) {
+			payload = make([]byte, length)
+		} else {
+			payload = payload[:length]
+		}
 		if _, err := io.ReadFull(reader, payload); err != nil {
 			return frames, offset, io.ErrUnexpectedEOF
 		}
 		if crc32.Checksum(payload, frameCRC) != binary.BigEndian.Uint32(header[12:16]) {
 			return frames, offset, fmt.Errorf("wal checksum mismatch at offset %d", offset)
 		}
-		record := new(pb.TelemetryRecord)
-		if err := proto.Unmarshal(payload, record); err != nil {
+		nodeUUID, sessionID, start, end, kind, err := identityFromPayload(payload)
+		if err != nil {
 			return frames, offset, fmt.Errorf("decode wal record at offset %d: %w", offset, err)
-		}
-		var nodeUUID, sessionID []byte
-		var start, end uint64
-		kind := frameKindEvent
-		if event := record.GetEvent(); event != nil {
-			nodeUUID, sessionID, start, end = event.GetNodeUuid(), event.GetSessionId(), event.GetSequence(), event.GetSequence()
-		} else if gap := record.GetGap(); gap != nil {
-			kind = frameKindGap
-			nodeUUID, sessionID, start, end = gap.GetNodeUuid(), gap.GetSessionId(), gap.GetStartSequence(), gap.GetEndSequence()
 		}
 		frames = append(frames, scannedFrame{
 			offset: offset, length: length, kind: kind, start: start, end: end,
-			nodeUUID: append([]byte(nil), nodeUUID...), session: append([]byte(nil), sessionID...),
+			nodeUUID: nodeUUID, session: sessionID,
 		})
 		offset += int64(frameHeaderSize) + int64(length)
 	}
@@ -852,7 +916,7 @@ func (item *segment) readRecord(frame frameRef) (*pb.TelemetryRecord, error) {
 		return nil, err
 	}
 	record := new(pb.TelemetryRecord)
-	if err := proto.Unmarshal(payload, record); err != nil {
+	if err := unmarshalPayload(payload, record); err != nil {
 		return nil, err
 	}
 	return record, nil
