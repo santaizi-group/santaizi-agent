@@ -1,6 +1,6 @@
 module github.com/hi2shark/santaizi-agent
 
-go 1.25.0
+go 1.26.10
 
 require (
 	github.com/AlecAivazis/survey/v2 v2.3.7
