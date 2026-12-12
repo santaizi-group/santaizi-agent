@@ -74,6 +74,15 @@ curl -fSL https://raw.githubusercontent.com/santaizi-group/santanzi-dashboard/ma
 
 Windows 使用同仓 `script/upgrade.ps1`。须先升级面板；协议不兼容时走清洁安装，不要用升级脚本。
 
+本地 zip 升级（内网 / 离线，保留配置 / 身份 / WAL；目标机需 `curl` 与 `unzip`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/santaizi-group/santaizi-dashboard-rs/main/script/upgrade_agent.sh \
+  | bash -s -- --bin-path /srv/santaizi-agent_linux_amd64.zip
+```
+
+zip 内二进制须位于根目录、文件名固定为 `santaizi-agent`；建议按官方命名 `santaizi-agent_linux_<架构>.zip`。同目录放 `checksums.txt` 会校验 SHA256（条目名须与 zip 文件名一致），没有则不校验。等价环境变量 `SANTAIZI_AGENT_BIN_PATH`。Go 探针的一键安装脚本不支持本地 zip：先按常规命令安装，再用本命令替换二进制。
+
 卸载：
 
 ```bash
