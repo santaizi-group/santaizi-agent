@@ -30,6 +30,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -1226,7 +1227,14 @@ func (m *telemetryManager) dialOptions(useTLS, insecureTLS, withAuth bool, serve
 	} else {
 		transport = grpc.WithTransportCredentials(insecure.NewCredentials())
 	}
-	options := []grpc.DialOption{transport}
+	options := []grpc.DialOption{
+		transport,
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                30 * time.Second,
+			Timeout:             10 * time.Second,
+			PermitWithoutStream: true,
+		}),
+	}
 	if withAuth {
 		options = append(options, grpc.WithPerRPCCredentials(&m.auth))
 	}
